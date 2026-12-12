@@ -20,7 +20,8 @@
 #   3. the instance `devsrv`, owned by the user who ran sudo: vz, Ubuntu 24.04
 #      cloud image pinned by URL and SHA-256 in the template, NO host mounts (a
 #      server, not a dev shell: the VM cannot read the user's files), no
-#      automatic port forwarding to the Mac, an 8 GiB swap file
+#      automatic port forwarding to the Mac, an 8 GiB swap file. An existing
+#      instance with other settings is updated to these (its disk size aside)
 #   4. /Library/LaunchDaemons/com.kempu.devsrv-lima.plist: starts the VM when
 #      the Mac boots, as that user, restarted if it stops. A daemon, so it needs
 #      no login. A Mac with FileVault still waits at the disk unlock screen
@@ -155,7 +156,9 @@ check_host() {
 # Lima
 # ---------------------------------------------------------------------------
 install_lima() {
-  if [ -x "$LIMA" ] && [ "$("$LIMA" --version 2>/dev/null | awk '{print $NF}')" = "$LIMA_VERSION" ]; then
+  # As the user: limactl exits 1 for root, even for --version, and a version
+  # that reads as missing reinstalls Lima, which boots out the running VM.
+  if [ -x "$LIMA" ] && [ "$(as_user "$LIMA" --version 2>/dev/null | awk '{print $NF}')" = "$LIMA_VERSION" ]; then
     note "Lima $LIMA_VERSION already installed"
     return 0
   fi
@@ -200,8 +203,12 @@ containerd:
 ssh:
   loadDotSSHPubKeys: false
   forwardAgent: false
+# Lima skips an ignore rule naming 127.0.0.1 for a port bound on 0.0.0.0, and
+# a rule is TCP-only unless it says otherwise: 0.0.0.0 and any cover both.
 portForwards:
-  - guestPortRange: [1, 65535]
+  - guestIP: 0.0.0.0
+    proto: any
+    guestPortRange: [1, 65535]
     ignore: true
 # Swap: with none, a full guest livelocks instead of killing the process that grew.
 provision:
@@ -231,10 +238,30 @@ instance_status() {
 }
 
 create_instance() {
-  if [ -n "$(instance_status)" ]; then note "instance $INSTANCE exists"; return 0; fi
-  note "creating the instance $INSTANCE (${OPT_CPUS} cpus, ${OPT_MEMORY} GiB memory, ${OPT_DISK} GiB disk)"
-  # On stdin: limactl runs as the user, who cannot enter root's 0700 $TMP.
-  render_template | as_user "$LIMA" create --tty=false --name="$INSTANCE" - || die "limactl create failed"
+  if [ -z "$(instance_status)" ]; then
+    note "creating the instance $INSTANCE (${OPT_CPUS} cpus, ${OPT_MEMORY} GiB memory, ${OPT_DISK} GiB disk)"
+    # On stdin: limactl runs as the user, who cannot enter root's 0700 $TMP.
+    render_template | as_user "$LIMA" create --tty=false --name="$INSTANCE" - || die "limactl create failed"
+    return 0
+  fi
+  update_instance
+}
+
+# Lima keeps the template it was given as the instance's lima.yaml, and reads it
+# at every start, so a VM from an earlier release takes this one's settings by
+# a rewrite while it is stopped. The disk is sized when the VM is created.
+update_instance() {
+  local cfg="$RUN_HOME/.lima/$INSTANCE/lima.yaml" next="$RUN_HOME/.lima/$INSTANCE/lima.next.yaml" disk
+  [ -f "$cfg" ] || die "the instance $INSTANCE exists but has no $cfg; see limactl list"
+  if render_template | cmp -s - "$cfg"; then note "instance $INSTANCE exists"; return 0; fi
+  disk=$(sed -n 's/^disk: "\([0-9]*\)GiB"$/\1/p' "$cfg")
+  [ "$disk" = "$OPT_DISK" ] || die "the VM's disk is ${disk:-of unknown size} GiB and is set when the VM is created; run again with --disk ${disk:-<its size>}"
+  render_template | as_user tee "$next" >/dev/null
+  as_user "$LIMA" validate "$next" >/dev/null || { rm -f "$next"; die "Lima refused the new settings for the instance $INSTANCE"; }
+  note "updating the instance $INSTANCE to this release's settings; the VM restarts"
+  if launchctl print "system/$LABEL" >/dev/null 2>&1; then launchctl bootout "system/$LABEL"; fi
+  if [ "$(instance_status)" = Running ]; then as_user "$LIMA" stop "$INSTANCE"; fi
+  as_user mv "$next" "$cfg"
 }
 
 # ---------------------------------------------------------------------------
@@ -296,8 +323,9 @@ install_daemon() {
 # up, while the guest is still booting and SSH refuses connections. Ready is the
 # host agent's own `running` event (newline-delimited JSON in ha.stdout.log,
 # recreated at every start), sent once SSH and the boot scripts are done: what
-# `limactl start` waits for. The last running/exiting event decides, so the log
-# of a start this run stopped reads as not ready.
+# `limactl start` waits for. A start recreates the log before its host agent
+# runs, and Running needs a live host agent, so the pair cannot come from the
+# log of a VM this run stopped.
 wait_ready() {
   local i s="" last="" log="$RUN_HOME/.lima/$INSTANCE/ha.stdout.log"
   local logs="$RUN_HOME/.lima/$INSTANCE-launchd.log and $RUN_HOME/.lima/$INSTANCE/ha.stderr.log"
