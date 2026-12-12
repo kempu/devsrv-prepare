@@ -421,9 +421,15 @@ function Main {
 
   $rc = Invoke-LinuxPrepare -Enrol $enrol
   $enrol = $null
-  if ($rc -ne 0) { Fail "prepare-linux.sh in the distro ended with exit $rc; read its output above. Run the console's command again after fixing it (or ask for a new one if the credentials expired)" }
+  # 75: the server joined and its updater retries the first release by itself,
+  # which it can only do while the distro runs, so the keepalive is still set up.
+  if ($rc -ne 0 -and $rc -ne 75) { Fail "prepare-linux.sh in the distro ended with exit $rc; read its output above. Run the console's command again after fixing it (or ask for a new one if the credentials expired)" }
 
   Register-Keepalive
+  if ($rc -eq 75) {
+    Say "'$slug' has joined, but its first release did not apply yet; see above. It retries by itself every 15 minutes; nothing needs running again. Check after the next restart of Windows, before anyone signs in, that 'wsl -l -v' shows $DistroName as Running."
+    exit 75
+  }
   Say "done. '$slug' is prepared; it appears in the console when it first reports. Check after the next restart of Windows, before anyone signs in, that 'wsl -l -v' shows $DistroName as Running."
 }
 

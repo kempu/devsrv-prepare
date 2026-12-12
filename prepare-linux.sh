@@ -25,7 +25,10 @@
 #   6. join: POST /api/peer/join on a peer's gate; the bundle goes to S/secrets
 #      and S/server.json
 #   7. S/release/allowed_signers and known_hosts (pinned here, not fetched)
-#   8. clone of the release repo with the deploy key, then the updater's first run
+#   8. clone of the release repo with the deploy key; the updater from the
+#      highest server-<n> tag, signature verified, into S/bin with its crontab
+#      entry (so a first release that fails is retried); the updater's first run.
+#      Exit 75 when the server joined but that first release did not apply.
 #
 # What it never does: print or log a credential, put one in argv or in a file
 # outside S/secrets (the auth key lives 0600 in a tmpfs directory until
@@ -493,7 +496,7 @@ write_pins() {
 }
 
 # ---------------------------------------------------------------------------
-# 8. The release checkout and the updater's first run
+# 8. The release checkout, the updater from a verified release, its first run
 # ---------------------------------------------------------------------------
 clone_release() {
   local repo=$S/release/repo ssh
@@ -508,12 +511,84 @@ clone_release() {
   note "release repo at $repo"
 }
 
+# select_release: RELEASE_TAG = the highest server-<n> tag, refused unless it
+# is an annotated tag signed by the pinned release key whose signed object names
+# itself. The same checks as devsrv-update.sh's verify(): the updater installed
+# here is the code that verifies every later release, so it comes from a
+# verified one too, never from the default branch's unsigned working tree.
+RELEASE_TAG=
+select_release() {
+  local repo=$S/release/repo t latest='' out named
+  while IFS= read -r t; do
+    [[ $t =~ ^server-[1-9][0-9]{0,8}$ ]] || continue
+    if [ -z "$latest" ] || [ "${t#server-}" -gt "${latest#server-}" ]; then latest=$t; fi
+  done < <(as_devsrv git -C "$repo" tag -l 'server-*')
+  [ -n "$latest" ] || die "the release repo has no release tag (server-<n>) yet, so there is nothing to install"
+  [ "$(as_devsrv git -C "$repo" cat-file -t "refs/tags/$latest" 2>/dev/null)" = tag ] \
+    || die "$latest is a lightweight tag and carries no signature; refusing it"
+  out=$(as_devsrv git -C "$repo" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$S/release/allowed_signers" verify-tag "$latest" 2>&1) \
+    || die "$latest is not signed by the pinned release key; refusing it: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+  named=$(as_devsrv git -C "$repo" cat-file tag "refs/tags/$latest" | sed -n 's/^tag //p' | head -n 1)
+  [ "$named" = "$latest" ] || die "the signed tag object behind $latest is '$named'; refusing it"
+  RELEASE_TAG=$latest
+  note "release $RELEASE_TAG: signature verified"
+}
+
+# install_updater: S/bin/devsrv-update.sh from the verified release, the file
+# that release's own apply writes there too (terraform/server/main.tf).
+install_updater() {
+  local tmp
+  tmp=$(mktemp "$TMP/updater.XXXXXX")
+  as_devsrv git -C "$S/release/repo" show "refs/tags/$RELEASE_TAG^{commit}:terraform/server/scripts/devsrv-update.sh" > "$tmp" \
+    || die "$RELEASE_TAG has no terraform/server/scripts/devsrv-update.sh, so nothing can take a release here"
+  install -m 0755 "$tmp" "$S/bin/devsrv-update.sh"
+  fix_owner "$S/bin"
+  note "updater installed from $RELEASE_TAG"
+}
+
+# install_update_cron: the updater's crontab block, exactly as the release
+# writes it (terraform/server/update.tf: same marker, same entry), so a first
+# release that fails is retried every 15 minutes rather than never: the
+# release's own block only exists once an apply got that far. A block already
+# there is the release's and is left alone.
+UPDATE_CRON_MARKER=kempu-devsrv-update
+install_update_cron() {
+  local rc=0
+  # shellcheck disable=SC2016 # the inner bash expands them, from its environment
+  as_devsrv env BEGIN="# >>> $UPDATE_CRON_MARKER (managed by terraform — do not edit) >>>" \
+    END="# <<< $UPDATE_CRON_MARKER <<<" \
+    ENTRY="*/15 * * * * $S/bin/devsrv-update.sh >/dev/null 2>&1" \
+    LOCK="$S/crontab.lock" bash -c '
+      set -eu
+      exec 8>"$LOCK"
+      flock 8
+      current=$(crontab -l 2>/dev/null || true)
+      if printf "%s\n" "$current" | grep -qxF "$BEGIN"; then exit 3; fi
+      {
+        [ -z "$current" ] || printf "%s\n" "$current"
+        printf "%s\n" "$BEGIN" \
+          "# Takes a new signed release of the dev server stack: verify, gate, apply," \
+          "# post-check, report. Installed by prepare; every release rewrites this block." \
+          "$ENTRY" "$END"
+      } | crontab -
+    ' || rc=$?
+  case $rc in
+    0) note "updater scheduled every 15 minutes" ;;
+    3) note "the updater's crontab entry is already installed" ;;
+    *) die "could not install the updater's crontab entry (exit $rc)" ;;
+  esac
+}
+
+# Exit status when the server joined but its first release did not apply: the
+# cron entry above retries it, so the wrappers finish their own setup and do not
+# ask for a new run. 75 is sysexits' EX_TEMPFAIL.
+EXIT_UPDATE_PENDING=75
 UPDATER_RC=0
 run_updater() {
-  local updater=$S/release/repo/terraform/server/scripts/devsrv-update.sh
-  [ -f "$updater" ] || die "the release has no updater; nothing can install it"
   note "running the updater for the first time"
-  as_devsrv bash "$updater" || UPDATER_RC=$?
+  # DEVSRV_UPDATE_TEE: the updater writes to its log only, unless it runs on a
+  # terminal; this run's output is what the person running prepare reads.
+  as_devsrv env DEVSRV_UPDATE_TEE=1 bash "$S/bin/devsrv-update.sh" || UPDATER_RC=$?
 }
 
 # ---------------------------------------------------------------------------
@@ -553,13 +628,16 @@ main() {
   fix_owner "$H/.local"
   write_pins
   clone_release
+  select_release
+  install_updater
+  install_update_cron
   run_updater
 
   if [ "$UPDATER_RC" -eq 0 ]; then
     say "prepare: done. $ENROL_SLUG joined the estate and the first release was applied; it appears in the console when it first reports."
   else
-    say "prepare: $ENROL_SLUG joined the estate, but the first update FAILED (exit $UPDATER_RC). It is retried every 15 minutes; read the updater's output above. It appears in the console when it first reports."
-    exit "$UPDATER_RC"
+    say "prepare: $ENROL_SLUG joined the estate, but its first release did not apply (updater exit $UPDATER_RC); the updater's output above says why. It tries again every 15 minutes by itself and reports to the console once a release has applied; nothing needs running again."
+    exit "$EXIT_UPDATE_PENDING"
   fi
 }
 

@@ -382,6 +382,11 @@ main() {
   local rc=0
   run_linux_prepare "$enrol" || rc=$?
   enrol=
+  # 75: the server joined and its updater retries the first release by itself.
+  if [ "$rc" -eq 75 ]; then
+    say "prepare: the Lima VM '$INSTANCE' is set up ($LABEL starts it at boot) and the server has joined, but its first release did not apply yet; see above. It retries by itself every 15 minutes; nothing needs running again."
+    exit "$rc"
+  fi
   if [ "$rc" -ne 0 ]; then
     die "prepare-linux.sh in the VM ended with exit $rc; read its output above. Run the console's command again after fixing it (or ask for a new one if the credentials expired)" "$rc"
   fi
