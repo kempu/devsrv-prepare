@@ -232,11 +232,9 @@ instance_status() {
 
 create_instance() {
   if [ -n "$(instance_status)" ]; then note "instance $INSTANCE exists"; return 0; fi
-  local tpl="$TMP/$INSTANCE.yaml"
-  render_template > "$tpl"
-  chmod 0644 "$tpl"
   note "creating the instance $INSTANCE (${OPT_CPUS} cpus, ${OPT_MEMORY} GiB memory, ${OPT_DISK} GiB disk)"
-  as_user "$LIMA" create --tty=false --name="$INSTANCE" "$tpl" || die "limactl create failed"
+  # On stdin: limactl runs as the user, who cannot enter root's 0700 $TMP.
+  render_template | as_user "$LIMA" create --tty=false --name="$INSTANCE" - || die "limactl create failed"
 }
 
 # ---------------------------------------------------------------------------
