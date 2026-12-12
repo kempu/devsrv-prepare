@@ -292,15 +292,28 @@ install_daemon() {
   note "LaunchDaemon $LABEL loaded; the VM starts with the Mac"
 }
 
-wait_running() {
-  local i s=
+# `limactl list` says Running as soon as Lima's host agent and VM processes are
+# up, while the guest is still booting and SSH refuses connections. Ready is the
+# host agent's own `running` event (newline-delimited JSON in ha.stdout.log,
+# recreated at every start), sent once SSH and the boot scripts are done: what
+# `limactl start` waits for. The last running/exiting event decides, so the log
+# of a start this run stopped reads as not ready.
+wait_ready() {
+  local i s="" last="" log="$RUN_HOME/.lima/$INSTANCE/ha.stdout.log"
+  local logs="$RUN_HOME/.lima/$INSTANCE-launchd.log and $RUN_HOME/.lima/$INSTANCE/ha.stderr.log"
   for i in $(seq 1 240); do
     s=$(instance_status)
-    [ "$s" != Running ] || return 0
-    [ "$i" -ne 1 ] || note "waiting for the VM to boot (the first start downloads the image)"
+    last=$(grep -E '"(running|exiting)":true' "$log" 2>/dev/null | tail -n 1) || true
+    if [ "$s" = Running ]; then
+      case "$last" in
+        *'"degraded":true'*) die "the VM started degraded (Lima could not finish one of its start checks); see $logs" ;;
+        *'"running":true'*) return 0 ;;
+      esac
+    fi
+    [ "$i" -ne 1 ] || note "waiting for the VM to boot"
     sleep 5
   done
-  die "the VM is '${s:-missing}' after 20 minutes; see $RUN_HOME/.lima/$INSTANCE-launchd.log and $RUN_HOME/.lima/$INSTANCE/ha.stderr.log"
+  die "the VM is '${s:-missing}' and not ready after 20 minutes; see $logs"
 }
 
 # ---------------------------------------------------------------------------
@@ -337,7 +350,7 @@ main() {
   as_user mkdir -p "$RUN_HOME/.lima"
   create_instance
   install_daemon
-  wait_running
+  wait_ready
   local rc=0
   run_linux_prepare "$enrol" || rc=$?
   enrol=
