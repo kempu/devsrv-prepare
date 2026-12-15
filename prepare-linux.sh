@@ -19,7 +19,9 @@
 #   2. packages: git rsync jq curl cron unzip openssh-client python3, Docker CE
 #      (Docker's apt repo, key fingerprint pinned), Tailscale (its stable apt
 #      repo, key fingerprint pinned)
-#   3. user `devsrv` (reused if present), group docker, crontab allowed, no sudo
+#   3. user `devsrv` (reused if present), group docker, crontab allowed, no sudo;
+#      `devsrv-ddev` on every user's PATH (/usr/local/bin), where any login may
+#      ask `--where` and only devsrv may run a project's commands
 #   4. Terraform, pinned by version and SHA-256 per architecture, into S/bin
 #   5. tailscale up (tag:devsrv-host, Tailscale SSH, hostname = slug)
 #   6. join: POST /api/peer/join on a peer's gate; the bundle goes to S/secrets
@@ -34,7 +36,8 @@
 # outside S/secrets (the auth key lives 0600 in a tmpfs directory until
 # `tailscale up` returns), open a port (no firewall change; nothing listens
 # publicly that Docker and the later releases do not publish themselves), or
-# grant devsrv sudo.
+# grant devsrv sudo. The one sudoers rule it writes lets other logins run
+# `devsrv-ddev --where` AS devsrv, never anything as root.
 #
 # Its tests source this file and run main
 # against a fake root with every external command stubbed. DEVSRV_TEST=1 plus
@@ -121,6 +124,8 @@ init_paths() {
   CRON_ALLOW=$R/etc/cron.allow
   CRON_DENY=$R/etc/cron.deny
   RUN_DIR=$R/run
+  PATH_CMD=$R/usr/local/bin/devsrv-ddev
+  SUDOERS_FILE=$R/etc/sudoers.d/kempu-devsrv-ddev
 }
 
 # ---------------------------------------------------------------------------
@@ -266,7 +271,7 @@ install_repo() {
 install_packages() {
   note "installing base packages"
   apt_update
-  apt_install ca-certificates curl git rsync jq cron unzip openssh-client python3 util-linux
+  apt_install ca-certificates curl git rsync jq cron unzip openssh-client python3 util-linux sudo
 
   install_repo "https://download.docker.com/linux/$OS_ID/gpg" 1 "$DOCKER_KEYRING" "$DOCKER_SIGNER_FPR" "$DOCKER_LIST" \
     "deb [arch=$ARCH signed-by=${DOCKER_KEYRING#"$R"}] https://download.docker.com/linux/$OS_ID $OS_CODENAME stable"
@@ -315,6 +320,51 @@ setup_user() {
   mkdir -p "$S/bin" "$S/secrets" "$S/release"
   chmod 0700 "$S/secrets"
   fix_owner "$H/.local"
+}
+
+# install_path_cmd: /usr/local/bin/devsrv-ddev, so a project lookup works for
+# whoever SSHes in (a Lima guest login, a WSL distro's own user), not only for
+# the server user, whose copy is S/bin/devsrv-ddev (written by every release).
+# The server user gets that script itself. Any other login may ask only
+# `--where <name>`, which runs AS the server user through one sudoers rule:
+# that answer names the server user (the console's record of this server), so
+# a client follows a project to the account that owns it, never to the login
+# that asked. A project's own commands stay with the server user — running
+# them as it would make every login on the machine docker-equivalent.
+install_path_cmd() {
+  local target=$H/.local/share/kempu-devsrv/bin/devsrv-ddev t
+  # Both go into sudoers, where , : = \ and spaces are syntax.
+  [[ ${target#"$R"} =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the home directory of $SERVER_USER ('${H#"$R"}') has characters a sudoers rule cannot hold"
+  [[ $SERVER_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || die "server user '$SERVER_USER' cannot be named in a sudoers rule"
+  target=${target#"$R"}
+  mkdir -p "${PATH_CMD%/*}" "${SUDOERS_FILE%/*}"
+
+  t=$(mktemp "$TMP/path-cmd.XXXXXX")
+  cat > "$t" <<EOF
+#!/bin/sh
+# devsrv-ddev for every login on this server. Written by prepare-linux.sh; a
+# new run of the server's setup command rewrites it.
+# $SERVER_USER runs the script itself; any other login may only ask where a
+# project runs (--where <name>), answered as $SERVER_USER.
+owner=$SERVER_USER
+cmd=$target
+if [ "\$(id -un)" = "\$owner" ]; then exec "\$cmd" "\$@"; fi
+if [ "\${1:-}" = --where ] && [ \$# -eq 2 ]; then exec sudo -n -u "\$owner" "\$cmd" --where "\$2"; fi
+echo "devsrv-ddev: as \$(id -un) only 'devsrv-ddev --where <name>' answers here; a project's commands run as \$owner (ssh \$owner@<this server>)" >&2
+exit 2
+EOF
+  install -m 0755 "$t" "$PATH_CMD"
+
+  t=$(mktemp "$TMP/sudoers.XXXXXX")
+  cat > "$t" <<EOF
+# Written by prepare-linux.sh: any login may ask $SERVER_USER's devsrv-ddev
+# where a project runs (/usr/local/bin/devsrv-ddev --where <name>). Nothing else.
+ALL ALL=($SERVER_USER) NOPASSWD: $target --where *
+EOF
+  chmod 0440 "$t"
+  visudo -cqf "$t" >/dev/null || die "visudo refused the sudoers rule for devsrv-ddev; nothing was installed"
+  install -m 0440 "$t" "$SUDOERS_FILE"
+  note "devsrv-ddev is on every user's PATH (--where for any login)"
 }
 
 # fix_owner DIR: devsrv owns everything under DIR except the two pinned files
@@ -616,6 +666,7 @@ main() {
   note "preparing $ENROL_SLUG on $OS_ID $OS_VERSION ($ARCH)"
   install_packages
   setup_user
+  install_path_cmd
   install_terraform
   if already_joined; then
     note "already joined (secrets and server.json exist); not using the join code again"
